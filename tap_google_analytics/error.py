@@ -319,3 +319,11 @@ def describe_error(error: BaseException) -> dict:
             next((e for e in _chain(error) if isinstance(e, GoogleAPICallError)), error)
         ).__name__,
     }
+
+
+def is_timeout_error(error: BaseException) -> bool:
+    """Return True when Google timed out on the request (504 / gRPC DEADLINE_EXCEEDED / a
+    timed-out connection): a smaller request, fewer days or fewer rows per page, can succeed
+    where sending the same one again keeps timing out."""
+    return is_transient_error(error) and describe_error(error)["cause"] == "timeout"
+

@@ -23,6 +23,7 @@ from tap_google_analytics.error import TapGaQuotaExhaustedError
 from tap_google_analytics.error import describe_error
 from tap_google_analytics.error import is_permission_denied_error
 from tap_google_analytics.error import is_quota_error
+from tap_google_analytics.error import is_timeout_error
 from tap_google_analytics.property_ids import get_configured_property_ids
 from tap_google_analytics.quota_manager import DEFAULT_TRANSIENT_RETRIES, QuotaManager
 from tap_google_analytics.time_dimensions import (
@@ -49,6 +50,14 @@ PROGRESS_KEY = "property_progress"
 # instead of the stream's bookmark (Aria gn-947291-ga4-8a53c1: a property swapped in got 30 days).
 BOOKMARKS_KEY = "property_bookmarks"
 LOOKBACK = timedelta(days=30)
+# Rows per page (the API's maximum is 250,000) and the smallest page a timeout shrinks it to.
+DEFAULT_PAGE_SIZE = 100000
+DEFAULT_MIN_PAGE_SIZE = 10000
+# Timed-out attempts at one request before it is made smaller (fewer days, then fewer rows).
+TIMEOUT_RETRIES_BEFORE_SPLIT = 1
+# Time dimensions whose rows are one per day or hour: a window can be split into days without
+# changing any row (a week's or month's row would be split in two).
+SPLITTABLE_TIME_DIMENSIONS = ("date", "dateHour")
 
 
 class GoogleAnalyticsStream(Stream):
@@ -71,7 +80,10 @@ class GoogleAnalyticsStream(Stream):
 
         self.end_date = self._get_end_date()
         self.property_ids = get_configured_property_ids(self.config)
-        self.page_size = 100000
+        self.page_size = max(1, int(self.config.get("page_size") or DEFAULT_PAGE_SIZE))
+        self.min_page_size = min(
+            self.page_size, max(1, int(self.config.get("min_page_size") or DEFAULT_MIN_PAGE_SIZE))
+        )
         tap = getattr(self, "_tap", None)
         self.quota_manager = getattr(tap, "quota_manager", None) or QuotaManager(
             min_request_interval=float(self.config.get("request_delay_seconds", 0.5)),
@@ -424,30 +436,61 @@ class GoogleAnalyticsStream(Stream):
         self._write_state_message()
 
     def _request_window(self, api_report_def, start: str, end: str) -> t.Iterable[dict]:
-        """Every row of one property's report for start..end, page by page."""
-        next_page_token: t.Any = None
-        finished = False
-        while not finished:
-            resp = self._request_data(
-                api_report_def,
-                state_filter=start,
-                next_page_token=next_page_token,
-                end_date=end,
-            )
+        """Every row of one property's report for start..end, page by page.
+
+        When Google times out (504 / DEADLINE_EXCEEDED) on a request, it is made smaller
+        instead of being sent again and again (Aria gn-947291-ga4-46fb40: page_paths for
+        2026-11-01..29, 100,000 rows a page, timed out 9 times over 13 minutes):
+        - before any row of the range is out, a daily (or hourly) report's range is split in
+          two halves, each requested on its own, down to one day;
+        - after that, or when the range cannot be split, the page shrinks by half, down to
+          min_page_size, and the next page starts where the rows sent stop.
+        At the smallest request a timeout is retried as any transient error is.
+        """
+        offset = 0
+        page_size = self.page_size
+        first, last = date.fromisoformat(start), date.fromisoformat(end)
+        while True:
+            can_split = offset == 0 and first < last and self.time_dimension in SPLITTABLE_TIME_DIMENSIONS
+            can_shrink = page_size > self.min_page_size
+            try:
+                resp = self._query_api(
+                    api_report_def,
+                    start,
+                    end_date=end,
+                    offset=offset,
+                    limit=page_size,
+                    max_timeout_retries=TIMEOUT_RETRIES_BEFORE_SPLIT if (can_split or can_shrink) else None,
+                    log_failure=not (can_split or can_shrink),
+                )
+            except Exception as e:
+                if not is_timeout_error(e) or not (can_split or can_shrink):
+                    raise
+                if can_split:
+                    middle = first + (last - first) // 2
+                    self.logger.warning(
+                        "GA4 timed out on property %s, stream %s, %s..%s; requesting %s..%s and "
+                        "%s..%s on their own",
+                        self.property_id, self.name, start, end,
+                        start, middle.isoformat(), (middle + timedelta(days=1)).isoformat(), end,
+                    )
+                    yield from self._request_window(api_report_def, start, middle.isoformat())
+                    yield from self._request_window(
+                        api_report_def, (middle + timedelta(days=1)).isoformat(), end
+                    )
+                    return
+                page_size = max(self.min_page_size, page_size // 2)
+                self.logger.warning(
+                    "GA4 timed out on property %s, stream %s, %s..%s, offset %s; pages of %s "
+                    "rows from here",
+                    self.property_id, self.name, start, end, offset, page_size,
+                )
+                continue
 
             yield from self._parse_response(resp)
-
-            previous_token = copy.deepcopy(next_page_token)
-            next_page_token = self._get_next_page_token(
-                response=resp, previous_token=previous_token
-            )
-            if next_page_token and next_page_token == previous_token:
-                msg = (
-                    f"Loop detected in pagination. "
-                    f"Pagination token {next_page_token} is identical to prior token."
-                )
-                raise RuntimeError(msg)
-            finished = not next_page_token
+            offset += page_size
+            if not resp or offset >= resp.row_count:
+                return
 
     def _get_next_page_token(self, response: RunReportResponse, previous_token) -> t.Any:
         """Get the next page token from a response.
@@ -537,7 +580,16 @@ class GoogleAnalyticsStream(Stream):
             yield record
 
     def _query_api(
-        self, report_definition, state_filter, pageToken=None, end_date=None
+        self,
+        report_definition,
+        state_filter,
+        pageToken=None,
+        end_date=None,
+        *,
+        offset: int | None = None,
+        limit: int | None = None,
+        max_timeout_retries: int | None = None,
+        log_failure: bool = True,
     ) -> RunReportResponse:
         """Run one page of the report for the current property.
 
@@ -546,14 +598,15 @@ class GoogleAnalyticsStream(Stream):
         Google returned (property, stream, date range, offset, HTTP / gRPC status, reason,
         attempts), and the error raised names the property.
         """
-        offset = (pageToken or 0) * self.page_size
+        limit = limit or self.page_size
+        offset = (pageToken or 0) * limit if offset is None else offset
         end_date = end_date or self.end_date
         request = RunReportRequest(
             property=f"properties/{self.property_id}",
             dimensions=report_definition["dimensions"],
             metrics=report_definition["metrics"],
             date_ranges=[DateRange(start_date=state_filter, end_date=end_date)],
-            limit=self.page_size,
+            limit=limit,
             metric_filter=report_definition["metricFilter"],
             dimension_filter=report_definition["dimensionFilter"],
             offset=offset,
@@ -568,6 +621,7 @@ class GoogleAnalyticsStream(Stream):
             return self.quota_manager.call(
                 self.analytics.run_report,
                 request,
+                max_timeout_retries=max_timeout_retries,
                 label=label,
                 quota_context={"property_id": self.property_id, "stream": self.name},
             )
@@ -585,13 +639,17 @@ class GoogleAnalyticsStream(Stream):
                 "start_date": state_filter,
                 "end_date": end_date,
                 "offset": offset,
-                "limit": self.page_size,
+                "limit": limit,
                 "attempts": self.quota_manager.last_attempts,
                 "seconds": round(self.quota_manager.last_seconds, 1),
                 **describe_error(e),
             }
-            # One line with no traceback: the caller (e.g. Aria's singer-connector) reads it.
-            self.logger.error("REQUEST FAILED %s", json.dumps(detail, sort_keys=True))  # noqa: TRY400
+            if log_failure or not is_timeout_error(e):
+                # One line with no traceback: the caller (e.g. Aria's singer-connector) reads
+                # it. Not for a timeout the caller answers with a smaller request.
+                self.logger.error("REQUEST FAILED %s", json.dumps(detail, sort_keys=True))  # noqa: TRY400
+            else:
+                self.logger.warning("REQUEST TIMED OUT %s", json.dumps(detail, sort_keys=True))
             if is_quota_error(e):
                 raise RuntimeError(
                     f"Exceeded maximum retries waiting for GA4 quota reset on property "
