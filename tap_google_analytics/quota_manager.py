@@ -14,6 +14,7 @@ from tap_google_analytics.error import (
     classify_quota_error,
     describe_error,
     is_quota_error,
+    is_timeout_error,
     is_transient_error,
 )
 
@@ -219,6 +220,7 @@ class QuotaManager:
         func: Callable[..., T],
         *args,
         max_hourly_retries: int | None = None,
+        max_timeout_retries: int | None = None,
         label: str | None = None,
         quota_context: dict[str, Any] | None = None,
         **kwargs,
@@ -232,7 +234,9 @@ class QuotaManager:
         Daily token errors are not retried (waiting will not recover them).
         Server errors and dropped connections (5xx, gRPC UNAVAILABLE / DEADLINE_EXCEEDED /
         INTERNAL, connection reset, timeouts) are retried with exponential backoff and jitter,
-        up to ``max_transient_retries`` times. ``label`` names the request in the logs.
+        up to ``max_transient_retries`` times. ``max_timeout_retries`` gives up sooner on
+        timeouts (504 / DEADLINE_EXCEEDED), for a caller that sends a smaller request instead.
+        ``label`` names the request in the logs.
         ``last_attempts`` / ``last_seconds`` say how the call went, also when it raises.
         """
         hourly_retries = (
@@ -241,6 +245,7 @@ class QuotaManager:
         hourly_attempts = 0
         short_attempts = 0
         transient_attempts = 0
+        timeout_attempts = 0
         started = time.monotonic()
         self.last_attempts = 0
         self.last_seconds = 0.0
@@ -256,6 +261,10 @@ class QuotaManager:
                     transient_attempts += 1
                     if transient_attempts > self.max_transient_retries:
                         raise
+                    if max_timeout_retries is not None and is_timeout_error(exc):
+                        timeout_attempts += 1
+                        if timeout_attempts > max_timeout_retries:
+                            raise
                     self.wait_transient(transient_attempts, exc, label)
                     continue
                 if not is_quota_error(exc):

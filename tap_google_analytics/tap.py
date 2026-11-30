@@ -156,6 +156,22 @@ class TapGoogleAnalytics(Tap):
             default=True,
         ),
         th.Property(
+            "page_size",
+            th.IntegerType,
+            description=(
+                "Rows per request (GA4 allows up to 250,000). When Google times out (504 / "
+                "DEADLINE_EXCEEDED), a daily report's date range is split in halves down to one "
+                "day before any row of it is out, then the page halves down to min_page_size."
+            ),
+            default=100000,
+        ),
+        th.Property(
+            "min_page_size",
+            th.IntegerType,
+            description="The smallest page a timeout shrinks page_size to.",
+            default=10000,
+        ),
+        th.Property(
             "request_delay_seconds",
             th.NumberType,
             description=(
