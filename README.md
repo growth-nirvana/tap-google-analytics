@@ -274,6 +274,25 @@ There may be situations where you won't want to save a file to your meltano dire
 
 
 
+
+### Filters
+
+A report may carry a `dimensionFilter` and a `metricFilter`: GA4 [FilterExpressions](https://developers.google.com/analytics/devguides/reporting/data/v1/rest/v1beta/FilterExpression). Either spelling works: the API's REST JSON (`andGroup`, `fieldName`, `stringFilter`, `matchType`) or the proto field names (`and_group`, `field_name`, `string_filter`, `match_type`). A filter the API can't take (an unknown field, a bad enum value) stops the tap before any request, naming the report.
+
+```
+{
+  "name": "downloads",
+  "dimensions": ["date", "eventName"],
+  "metrics": ["eventCount"],
+  "dimensionFilter": {
+    "filter": {
+      "fieldName": "eventName",
+      "stringFilter": {"matchType": "FULL_REGEXP", "value": ".*download.*"}
+    }
+  }
+}
+```
+
 ## Usage
 
 You can easily run `tap-google-analytics` by itself or in a pipeline using [Meltano](https://meltano.com/).

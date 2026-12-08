@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 
 from tap_google_analytics.client import GoogleAnalyticsStream
 from tap_google_analytics.error import is_permission_denied_error, is_quota_error
+from tap_google_analytics.filters import filter_errors
 from tap_google_analytics.property_ids import get_configured_property_ids
 from tap_google_analytics.quota_manager import QuotaManager
 from tap_google_analytics.time_dimensions import TIME_DIMENSIONS
@@ -107,6 +108,20 @@ class TapGoogleAnalytics(Tap):
                         "metrics",
                         th.ArrayType(th.StringType),
                         description="Google Analytics Metrics",
+                    ),
+                    th.Property(
+                        "dimensionFilter",
+                        th.ObjectType(),
+                        description=(
+                            "A GA4 FilterExpression on dimensions, in the API's JSON "
+                            "(andGroup, fieldName, stringFilter) or proto field names "
+                            "(and_group, field_name, string_filter)"
+                        ),
+                    ),
+                    th.Property(
+                        "metricFilter",
+                        th.ObjectType(),
+                        description="A GA4 FilterExpression on metrics, in either spelling",
                     ),
                 ),
             ),
@@ -538,6 +553,9 @@ class TapGoogleAnalytics(Tap):
         )
         # Load reports first so metadata fetch can fall back to inferred types.
         self.reports_definition = self._get_reports_config()
+        # A filter the API can't take fails here, before any request, naming its report.
+        if errors := filter_errors(self.reports_definition):
+            raise ValueError("Invalid report filters: " + "; ".join(errors))
         self.property_metadata = {}
         self.dimensions_ref, self.metrics_ref = self._fetch_valid_api_metadata()
         self._validate_report_def(self.reports_definition)
