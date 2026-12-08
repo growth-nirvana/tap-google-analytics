@@ -23,6 +23,7 @@ from tap_google_analytics.error import TapGaQuotaExhaustedError
 from tap_google_analytics.error import describe_error
 from tap_google_analytics.error import is_permission_denied_error
 from tap_google_analytics.error import is_quota_error
+from tap_google_analytics.filters import parse_filter
 from tap_google_analytics.error import is_timeout_error
 from tap_google_analytics.property_ids import get_configured_property_ids
 from tap_google_analytics.quota_manager import DEFAULT_TRANSIENT_RETRIES, QuotaManager
@@ -184,11 +185,9 @@ class GoogleAnalyticsStream(Stream):
         for metric in report_def_raw["metrics"]:
             report_definition["metrics"].append(Metric(name=metric))
 
-        if "metricFilter" in report_def_raw:
-            report_definition["metricFilter"] = report_def_raw["metricFilter"]
-
-        if "dimensionFilter" in report_def_raw:
-            report_definition["dimensionFilter"] = report_def_raw["dimensionFilter"]
+        # GA4's REST JSON (andGroup, fieldName) or the proto names (and_group, field_name).
+        report_definition["metricFilter"] = parse_filter(report_def_raw.get("metricFilter"))
+        report_definition["dimensionFilter"] = parse_filter(report_def_raw.get("dimensionFilter"))
 
         # Add segmentIds to the request if the stream contains them
         if "segments" in report_def_raw:
